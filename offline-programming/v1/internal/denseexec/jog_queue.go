@@ -169,7 +169,7 @@ func (r *RTCoreController) noteJogStopRetiredLocked(h *jointJogHold) {
 }
 
 // noteJogStopEnded marks the retired lane's End as returned, whatever its result.
-func (r *RTCoreController) noteJogStopEnded(lane any) {
+func (r *RTCoreController) noteJogStopEnded(lane any, err error) {
 	t := reflect.TypeOf(lane)
 	if t == nil || !t.Comparable() {
 		return
@@ -178,6 +178,15 @@ func (r *RTCoreController) noteJogStopEnded(lane any) {
 	defer r.mu.Unlock()
 	if s := r.jogStop; s != nil && s.lane == lane && !s.ended {
 		s.ended, s.endedAt = true, time.Now()
+		if g := r.lastGrip; g != nil && g.lane == lane && g.report.State == "stopping" {
+			if err != nil {
+				g.report.State = "incomplete"
+				g.cancel()
+			} else {
+				g.endConfirmed = true
+				g.completeIfSettled()
+			}
+		}
 	}
 }
 
@@ -305,6 +314,7 @@ func (r *RTCoreController) refreshQueuedJogLocked(in JointJogIntent, stamp time.
 		return nil
 	}
 	if origin > q.origin {
+		in.TorqueStop = held.TorqueStop // Begin owns the rule across queued refreshes.
 		q.intent, q.stamp, q.origin = in, stamp, origin
 	}
 	q.refreshes++

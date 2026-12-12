@@ -32,6 +32,8 @@ import (
 // Operator end codes.
 const (
 	JogEndReleased             = "released"
+	JogEndTorqueReached        = "torque_reached"
+	JogEndIncompleteTelemetry  = "incomplete_telemetry"
 	JogEndInputDeadlineExpired = "input_deadline_expired"
 	JogEndPathUnderrun         = "path_underrun"
 	JogEndPlayableEnd          = "playable_end"
@@ -78,8 +80,9 @@ const (
 // reasons (pathEndCodes) -- to one operator code. A cause missing here is
 // JogEndUnknown: shown with its raw code, never hidden.
 var jogEndCauses = map[string]string{
-	"":               JogEndReleased,
-	"trace_complete": JogEndReleased,
+	"":                  JogEndReleased,
+	"trace_complete":    JogEndReleased,
+	JogEndTorqueReached: JogEndTorqueReached, JogEndIncompleteTelemetry: JogEndIncompleteTelemetry, JogEndDriveFault: JogEndDriveFault,
 	// Operator input stopped arriving in time (OLP's own deadman, native's
 	// speed deadline, or an intent native refused for its timing).
 	"jog_input_deadline_expired": JogEndInputDeadlineExpired, "jog_expired": JogEndInputDeadlineExpired,
@@ -233,7 +236,7 @@ func driveFaultWords(s *control.Status, ids []string) string {
 // Stop or Halt, a limit or a resolver gate keeps its own words.
 func driveFaultMayExplain(code string) bool {
 	switch code {
-	case JogEndSessionStale, JogEndInhibited, JogEndTransportLost, JogEndUnknown,
+	case JogEndIncompleteTelemetry, JogEndSessionStale, JogEndInhibited, JogEndTransportLost, JogEndUnknown,
 		JogEndCommandRefused, JogEndGeneratorFault, JogEndInputDeadlineExpired, JogEndPathUnderrun, JogEndRefusedAtStart:
 		return true
 	}
@@ -467,6 +470,10 @@ func classifyServerEnd(f jogEndFacts) jogEndClass {
 			pathName(pathStopNames, f.stopReason), pathName(pathGoverningNames, f.governing), f.ahead, f.underruns)
 	}
 	switch code {
+	case JogEndTorqueReached:
+		c.text, c.detail, c.popup = "J7 reached the requested grip torque.", "cause=torque_reached", false
+	case JogEndIncompleteTelemetry:
+		c.text, c.detail = "J7 grip telemetry was interrupted.", "cause=incomplete_telemetry"
 	case JogEndReleased:
 		c.text, c.popup = "Jog released.", f.endedByOther != ""
 		if f.endedByOther != "" {
@@ -551,6 +558,9 @@ func classifyServerEnd(f jogEndFacts) jogEndClass {
 			c.detail = fmt.Sprintf("cause=%s: OLP's resolver or path stream failed%s", f.cause, nativeStop)
 		}
 	case JogEndDriveFault:
+		if f.driveFault == "" {
+			f.driveFault = "drive fault in grip telemetry"
+		}
 		c.text, c.repull, c.disarmed = driveFaultText(f.driveFault, f.atStart), RepullAfterRearm, true
 		c.detail = fmt.Sprintf("cause=%s: native ended the hold for a drive fault: %s;%s", f.cause, f.driveFault, nativeStop)
 	case JogEndStartMismatch:
@@ -709,6 +719,10 @@ func (r *RTCoreController) attributeJogEndToDriveFaultLocked(s *control.Status) 
 	end.Code, end.Text, end.Repull, end.Popup, end.Disarmed = JogEndDriveFault, driveFaultText(words, end.AtStart), RepullAfterRearm, true, true
 	end.Detail += fmt.Sprintf(" reattributed_from=%s after_ms=%d: native ended the hold for a drive fault: %s", e.Code, time.Since(e.at).Milliseconds(), words)
 	r.lastJogEnd = &end
+	if g := r.lastGrip; g != nil && g.endSeq == e.Seq && s.AdapterIncarnation == g.adapter && s.DaemonIncarnation == g.daemon && s.Jog != nil && s.Jog.JogGeneration == g.report.Generation {
+		g.report.EndReason, g.report.State = "drive_fault", "incomplete"
+		g.cancel()
+	}
 	log.Printf("jog hold: end seq=%d code=%s (was %s, seen %d ms after the end): %s", end.Seq, JogEndDriveFault, e.Code, time.Since(e.at).Milliseconds(), words)
 }
 

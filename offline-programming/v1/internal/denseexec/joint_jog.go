@@ -65,6 +65,7 @@ type jointJogHold struct {
 	// path is set for a Cartesian path hold; its lane occupies this slot.
 	path  *cartesianPathHold
 	trace *traceHold
+	grip  *gripMonitor
 	// End evidence (jog_end.go): the client whose press began the hold, the
 	// jogged axis's measured position at the press and its peak measured
 	// speed (joint jogs; 10 Hz status).
@@ -139,8 +140,8 @@ func (r *RTCoreController) openJointJog(ctx context.Context, mask uint32, origin
 	return &remoteJointJog{RemoteJogSession: s, generation: o.JogGeneration}, nil
 }
 
-func (r *RTCoreController) endJointJog(s interface{ End(context.Context) error }) error {
-	defer r.noteJogStopEnded(s)
+func (r *RTCoreController) endJointJog(s interface{ End(context.Context) error }) (endErr error) {
+	defer func() { r.noteJogStopEnded(s, endErr) }()
 	ctx, cancel := context.WithTimeout(context.Background(), r.callBudget())
 	defer cancel()
 	r.mu.Lock()
@@ -271,6 +272,9 @@ func (r *RTCoreController) retireJointJogLocked(reason string) jointJogLane {
 		return nil
 	}
 	r.recordJogEndLocked(h, r.jogRevision-1, reason)
+	if h.grip != nil {
+		r.retireGripLocked(h, reason)
+	}
 	if live := r.pathLiveLocked(h, false); live != nil {
 		r.lastPathLive, r.lastPathLiveAt = live, time.Now()
 	}
@@ -285,6 +289,11 @@ func (r *RTCoreController) retireJointJogLocked(reason string) jointJogLane {
 
 func (r *RTCoreController) finishJointJog(h *jointJogHold, cause error) error {
 	r.mu.Lock()
+	return r.finishJointJogLocked(h, cause)
+}
+
+// finishJointJogLocked consumes the lock, retiring exactly this hold before I/O.
+func (r *RTCoreController) finishJointJogLocked(h *jointJogHold, cause error) error {
 	if r.jog != h {
 		r.mu.Unlock()
 		return cause
@@ -339,6 +348,11 @@ func (r *RTCoreController) JointJogState() JointJogState {
 	defer r.mu.Unlock()
 	s := JointJogState{Revision: r.jogRevision, Reason: r.jogReason, CadenceMS: jointJogCadence.Milliseconds(), Move: r.moveState,
 		FractionUpdates: r.description.PathJog != nil, ProportionalInput: true, LastEnd: r.lastJogEndLocked(), PathLive: r.jogLiveLocked()}
+	_, s.TorqueStopSupported = r.c.(gripTelemetry)
+	if r.lastGrip != nil {
+		report := r.lastGrip.report
+		s.GripReport = &report
+	}
 	if h := r.jog; h != nil {
 		s.Active, s.Axis, s.Sequence = true, h.intent.Axis, h.sequence
 		if h.lane != nil {
@@ -376,6 +390,21 @@ func (r *RTCoreController) jointJog(ctx context.Context, action string, in Joint
 	if r.session == nil || in.SessionID != r.session.ID || in.Revision != r.jogRevision {
 		r.mu.Unlock()
 		return rtRefused("jog_session_stale")
+	}
+	if in.TorqueStop != nil {
+		if action != "begin" || in.Axis != gripAxis || in.Direction != -1 || in.cartesian != nil || in.trace != nil || !in.TorqueStop.valid() {
+			r.mu.Unlock()
+			return rtRefused("grip_settings_invalid")
+		}
+		if _, ok := r.c.(gripTelemetry); !ok || len(r.description.Axes) <= gripAxis {
+			r.mu.Unlock()
+			return rtRefused("grip_telemetry_unavailable")
+		}
+		axis := r.description.Axes[gripAxis]
+		if axis.ID != "J7" || axis.PositionUnit != "rad" || !finiteJoint(axis.CountsPerUnit) || axis.CountsPerUnit <= 0 || axis.Sign != 1 && axis.Sign != -1 {
+			r.mu.Unlock()
+			return rtRefused("grip_axis_invalid")
+		}
 	}
 	if action == "end" {
 		// Ending a hold passes from any client (control.go); one that is not
@@ -555,6 +584,19 @@ func (r *RTCoreController) jointJog(ctx context.Context, action string, in Joint
 				h.sequence++
 			}
 		}
+		if in.TorqueStop != nil {
+			ready := r.startGripLocked(h)
+			r.mu.Unlock()
+			select {
+			case <-ready:
+			case <-holdContext.Done():
+			case <-call.Done():
+			}
+			r.mu.Lock()
+			if r.jog != h || call.Err() != nil || !h.grip.ready {
+				return r.finishJointJogLocked(h, rtRefused(JogEndIncompleteTelemetry))
+			}
+		}
 		// Preserve the newest receipt's original lifetime across preparation;
 		// readiness cannot refresh an expired press.
 		if h.preparing.origin > origin {
@@ -632,6 +674,9 @@ func (r *RTCoreController) observeJointJog() {
 				// rejected session. Keep fresh input flowing so the axis can
 				// finish decelerating and accept a later inward jog.
 				r.jogReason = "jog_limited"
+				if h.grip != nil && o.AppGrantGeneration == h.grip.grant && o.StateReason == ipcclient.JogReasonLimited && o.VelocityScalePpm == 0 {
+					cause = rtRefused("joint_limit")
+				}
 			} else if code != 0 {
 				cause = rtRefused("%s", nativeJointJogReason(code))
 			} else if r.jogReason == "jog_limited" {

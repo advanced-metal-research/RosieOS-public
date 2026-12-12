@@ -1,6 +1,11 @@
 package denseexec
 
-import "context"
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+)
 
 // JointJogIntent pins target, authority and browser hold revision. End advances
 // the revision even before Begin arrives, preventing delayed input resurrection.
@@ -13,6 +18,8 @@ type JointJogIntent struct {
 	Axis      int     `json:"axis"`
 	Direction int     `json:"direction"`
 	Fraction  float64 `json:"fraction"`
+	// TorqueStop is immutable for a closing J7 hold, supplied only on Begin.
+	TorqueStop *GripTorqueStop `json:"torque_stop,omitempty"`
 	// Opt-in proportional input: the ceiling is immutable for this hold.
 	// A strictly increasing client sequence prevents delayed speed replay.
 	MaxFraction   float64 `json:"max_fraction,omitempty"`
@@ -22,15 +29,37 @@ type JointJogIntent struct {
 	EndCause string `json:"end_cause,omitempty"`
 }
 
+// Opted-in requests use strict decoding: a misspelled rule or an additional
+// axis must never silently become a different motion. Keep legacy decoding.
+func (in *JointJogIntent) UnmarshalJSON(data []byte) error {
+	type wire JointJogIntent
+	var opt struct {
+		TorqueStop json.RawMessage `json:"torque_stop"`
+	}
+	if err := json.Unmarshal(data, &opt); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if opt.TorqueStop != nil {
+		if string(opt.TorqueStop) == "null" {
+			return errors.New("torque_stop must be an object")
+		}
+		decoder.DisallowUnknownFields()
+	}
+	return decoder.Decode((*wire)(in))
+}
+
 type JointJogState struct {
-	Active     bool           `json:"active"`
-	Revision   uint64         `json:"revision"`
-	Generation uint64         `json:"generation"`
-	Sequence   uint64         `json:"sequence"`
-	Axis       int            `json:"axis"`
-	Reason     string         `json:"reason"`
-	CadenceMS  int64          `json:"cadence_ms"`
-	Move       JointMoveState `json:"move"`
+	TorqueStopSupported bool           `json:"j7_torque_stop_supported,omitempty"`
+	GripReport          *GripReport    `json:"grip_report,omitempty"`
+	Active              bool           `json:"active"`
+	Revision            uint64         `json:"revision"`
+	Generation          uint64         `json:"generation"`
+	Sequence            uint64         `json:"sequence"`
+	Axis                int            `json:"axis"`
+	Reason              string         `json:"reason"`
+	CadenceMS           int64          `json:"cadence_ms"`
+	Move                JointMoveState `json:"move"`
 	// FractionUpdates: a Cartesian hold accepts fraction changes within the
 	// hold (path holds; the cell advertises path_jog). Proportional joint
 	// clients use the separate ProportionalInput opt-in below.

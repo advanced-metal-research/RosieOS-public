@@ -144,6 +144,7 @@ type RTCoreController struct {
 	// One (sequence, time) anchor into the telemetry ring per daemon
 	// incarnation, so a window read starts near the head (rt_core_telemetry.go).
 	telemetryAnchor *telemetryAnchor
+	lastGrip        *gripMonitor
 	// The description's resources, by digest, read once (rt_core_robot.go).
 	resources        robotResources
 	program          *control.Program
