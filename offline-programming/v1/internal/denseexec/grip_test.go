@@ -131,3 +131,34 @@ func TestGripCycleOwnershipAndDriveFault(t *testing.T) {
 		t.Fatal("stale drive status")
 	}
 }
+
+var nativeGripEnds = []struct {
+	name, reason string
+	change       func(*ipcclient.CycleCaptureRecordV2)
+}{
+	{"disarmed", "jog_not_ready", func(v *ipcclient.CycleCaptureRecordV2) { v.Armed = 0 }},
+	{"safety fault and disarm", "rt_core_fault", func(v *ipcclient.CycleCaptureRecordV2) { v.SafetyFaultMask, v.Armed = 1, 0 }},
+	{"execution fault", "rt_core_fault", func(v *ipcclient.CycleCaptureRecordV2) { v.ExecutionFaultReasons = 1 }},
+	{"inactive grant", "jog_authority_lost", func(v *ipcclient.CycleCaptureRecordV2) { v.GrantActive = 0 }},
+	{"released grant", "jog_authority_lost", func(v *ipcclient.CycleCaptureRecordV2) { v.AppGrantGeneration, v.GrantActive = 0, 0 }},
+	{"closed lane", "jog_closed", func(v *ipcclient.CycleCaptureRecordV2) { v.JogSessionOpen, v.JogAxisMask = 0, 0 }},
+	{"changed mask", "jog_wrong_identity", func(v *ipcclient.CycleCaptureRecordV2) { v.JogAxisMask = 1 }},
+	{"replacement lane with fault", "jog_wrong_identity", func(v *ipcclient.CycleCaptureRecordV2) { v.JogGeneration++; v.Ax[6].Statusword = 8 }},
+}
+
+func TestGripNativeEndReason(t *testing.T) {
+	g := gripReadings{grant: 1, report: GripReport{Generation: 17}}
+	for _, tc := range nativeGripEnds {
+		t.Run(tc.name, func(t *testing.T) {
+			v := gripCycle(3, 400)
+			tc.change(&v)
+			if got := g.nativeEndReason(&v, true); got != tc.reason {
+				t.Fatalf("got %q, want %q", got, tc.reason)
+			}
+		})
+	}
+	v := restCycle(4)
+	if reason := g.nativeEndReason(&v, false); reason != "" {
+		t.Fatalf("expected closure while waiting for standstill: %q", reason)
+	}
+}

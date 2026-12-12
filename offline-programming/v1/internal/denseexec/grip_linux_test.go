@@ -132,6 +132,42 @@ func TestGripJogReports(t *testing.T) {
 	}
 }
 
+// Let the 1 ms reader win the race against Status. Its cleanup must preserve
+// the cause in both the identity-bound grip report and the operator's last End.
+func TestGripReaderRetainsNativeEnd(t *testing.T) {
+	for _, tc := range nativeGripEnds {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c, in := gripFixture(t)
+			begin, err := r.JointJog(context.Background(), "begin", in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := gripCycle(3, 400)
+			tc.change(&v)
+			c.frames <- []ipcclient.CycleCaptureRecordV2{v}
+			rtAwait(t, func() bool { return !r.JointJogState().Active })
+			s := r.JointJogState()
+			if g := s.GripReport; g.State != "incomplete" || g.EndReason != tc.reason || g.Generation != begin.Generation || g.Trigger != nil {
+				t.Fatalf("grip report %+v", g)
+			}
+			if s.LastEnd == nil || s.LastEnd.Cause != tc.reason || s.LastEnd.Code == JogEndIncompleteTelemetry {
+				t.Fatalf("last End %+v", s.LastEnd)
+			}
+		})
+	}
+}
+
+func TestGripNativeCloseDuringPreparation(t *testing.T) {
+	r, c, in := gripFixture(t)
+	<-c.frames // Replace the initial open-lane record before starting the reader.
+	c.frames <- []ipcclient.CycleCaptureRecordV2{restCycle(2)}
+	state, err := r.JointJog(context.Background(), "begin", in)
+	jointCode(t, err, "jog_closed")
+	if state.Active || state.GripReport == nil || state.GripReport.EndReason != "jog_closed" || state.GripReport.State != "incomplete" {
+		t.Fatalf("closed before admission: %+v", state)
+	}
+}
+
 func TestGripPreviousReaderCannotEndNextJog(t *testing.T) {
 	r, c, in := gripFixture(t)
 	ctx := context.Background()

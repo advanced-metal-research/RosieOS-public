@@ -113,6 +113,33 @@ func (g *gripReadings) matches(v *ipcclient.CycleCaptureRecordV2) bool {
 		v.ConfigurationEpoch == g.config && v.HomeEpoch == g.home
 }
 
+// Capture records carry lane state, but no native close-reason code. Attribute
+// only what this cycle establishes, before releasing the hold to the End path.
+func (g *gripReadings) nativeEndReason(v *ipcclient.CycleCaptureRecordV2, active bool) string {
+	switch {
+	case v.Axes <= gripAxis:
+		return "incomplete_telemetry"
+	case v.AppGrantGeneration != g.grant:
+		return "jog_authority_lost"
+	case !g.matches(v):
+		return "jog_wrong_identity"
+	case gripDriveFault(v):
+		return "drive_fault"
+	case v.SafetyFaultMask != 0 || v.ExecutionFaultReasons != 0:
+		return "rt_core_fault"
+	case v.GrantActive == 0:
+		return "jog_authority_lost"
+	case v.Armed == 0:
+		return "jog_not_ready"
+	case active && v.JogSessionOpen == 0:
+		return "jog_closed"
+	case active && v.JogAxisMask != 1<<gripAxis:
+		return "jog_wrong_identity"
+	default:
+		return ""
+	}
+}
+
 // Two adjacent samples must show the same achieved coordinate after native
 // closure and ramp completion, with measured zero velocity and valid torque.
 func (g *gripReadings) settled(v *ipcclient.CycleCaptureRecordV2) bool {

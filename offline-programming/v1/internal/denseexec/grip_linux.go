@@ -130,27 +130,24 @@ func (r *RTCoreController) gripRecord(h *jointJogHold, v *ipcclient.CycleCapture
 		r.mu.Unlock()
 		return false
 	}
-	if !g.matches(v) {
-		// The cursor can start before the Begin. After admission, a changed fence
-		// ends observation; it can never acquire the generation that replaced it.
+	// The starting cursor can precede Begin. Once admitted, a changed
+	// identity ends this hold without attributing the successor's drive state.
+	if !g.ready && !g.matches(v) {
 		r.mu.Unlock()
-		return !g.ready
+		return true
 	}
-	a := &v.Ax[gripAxis]
-	if gripDriveFault(v) {
+	if reason := g.nativeEndReason(v, active); reason != "" {
 		if active {
-			_ = r.finishJointJogLocked(h, rtRefused("drive_fault"))
+			_ = r.finishJointJogLocked(h, rtRefused("%s", reason))
 		} else {
-			g.report.State, g.report.EndReason = "incomplete", "drive_fault"
+			g.report.State = "incomplete"
+			if reason == "drive_fault" {
+				g.report.EndReason = reason
+			}
 			r.mu.Unlock()
 		}
 		return false
 	}
-	if v.Armed == 0 || v.GrantActive == 0 || v.SafetyFaultMask != 0 || v.ExecutionFaultReasons != 0 {
-		r.mu.Unlock()
-		return false
-	}
-	valid := a.PdoFresh != 0 && a.TorqueValid != 0
 	if !active {
 		if g.settled(v) {
 			g.completeIfSettled()
@@ -158,17 +155,14 @@ func (r *RTCoreController) gripRecord(h *jointJogHold, v *ipcclient.CycleCapture
 		r.mu.Unlock()
 		return true
 	}
-	if v.JogAxisMask != 1<<gripAxis || v.JogSessionOpen == 0 {
-		r.mu.Unlock()
-		return false
-	}
 	// A stream can stay connected while returning empty batches, stale data or
 	// invalid PDOs. Only a fresh valid sample renews its observation deadline.
 	if s := r.observation; s != nil && s.Motion.TimeNS > v.TNs && s.Motion.TimeNS-v.TNs > uint64(h.lifetime) {
 		r.mu.Unlock()
 		return false
 	}
-	if valid {
+	a := &v.Ax[gripAxis]
+	if a.PdoFresh != 0 && a.TorqueValid != 0 {
 		g.watchdog.Reset(h.lifetime)
 		if !g.ready {
 			r.telemetryAnchor = &telemetryAnchor{daemon: g.daemon, sequence: v.Seq, timeNS: v.TNs, periodNS: 1_000_000}

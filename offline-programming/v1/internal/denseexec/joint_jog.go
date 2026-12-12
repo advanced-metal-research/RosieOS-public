@@ -593,7 +593,12 @@ func (r *RTCoreController) jointJog(ctx context.Context, action string, in Joint
 			case <-call.Done():
 			}
 			r.mu.Lock()
-			if r.jog != h || call.Err() != nil || !h.grip.ready {
+			if r.jog != h {
+				reason := h.grip.report.EndReason
+				r.mu.Unlock()
+				return rtRefused("%s", reason)
+			}
+			if call.Err() != nil || !h.grip.ready {
 				return r.finishJointJogLocked(h, rtRefused(JogEndIncompleteTelemetry))
 			}
 		}
