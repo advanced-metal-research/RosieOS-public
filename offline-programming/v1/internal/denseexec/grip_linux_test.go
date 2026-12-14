@@ -233,16 +233,53 @@ func TestGripRequestValidation(t *testing.T) {
 }
 
 // Exercise the production SDK reader, the jog lane and native closed/ramping
-// telemetry together. The shared fixture starts local simulator processes.
+// telemetry together. The shared fixture starts local simulator processes on
+// the Rosie 1400 machine, whose simulated A6-EC drives publish the torque,
+// measured velocity and homed coordinate the grip requires. Home is bounded
+// like the other composed Home tests, with the simulated browser heartbeat
+// holding the session through it.
 func TestGripFreeAirComposed(t *testing.T) {
-	c, _, _, _, cfg := rtComposedTransportFixture(t, false)
+	c, _, _, _, cfg := rtComposedMachineFixture(t, false, "config/machines/simulation/simulation-rosie1400.json", nil)
 	r, err := NewRTCore(cfg, Config{ControllerID: "offline-programming:grip-test"}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	defer r.Close(context.Background())
+	heartbeat := make(chan struct{})
+	defer func() { <-heartbeat }()
+	defer cancel()
+	go func() {
+		defer close(heartbeat)
+		// Unverified simulated browser cadence: 100 ms, as in the composed suite.
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if session := r.Status(ctx).Session; session != nil {
+					_, _ = r.Heartbeat(session.ID)
+				}
+			}
+		}
+	}()
+	if err := r.Home(ctx); err != nil {
+		t.Fatalf("simulated Home: %v", err)
+	}
+	// Arm needs every coordinate trusted after Home.
+	for trusted := false; !trusted; time.Sleep(10 * time.Millisecond) {
+		if ctx.Err() != nil {
+			t.Fatal("axes not trusted after Home")
+		}
+		s, err := c.Status(ctx)
+		trusted = err == nil && s.Core.SafetyFaultMask == 0
+		for _, a := range s.Axes {
+			trusted = trusted && a.PositionState == "trusted" && a.Readiness != "faulted"
+		}
+	}
 	if _, err := r.Arm(ctx, true); err != nil {
 		t.Fatal(err)
 	}
