@@ -350,7 +350,9 @@ func (u URDF) ChainJoints(base, link string) []string {
 		return nil
 	}
 	var chain []string
-	for at := link; at != base; {
+	// Count steps, not revolute joints: a cycle of fixed joints appends
+	// nothing to chain and would otherwise never trip the guard.
+	for steps, at := 0, link; at != base; steps++ {
 		parent, found := URDFJoint{}, false
 		for name, joint := range u.Joints {
 			if joint.Child == at {
@@ -361,7 +363,7 @@ func (u URDF) ChainJoints(base, link string) []string {
 				break
 			}
 		}
-		if !found || len(chain) > len(u.Joints) {
+		if !found || steps >= len(u.Joints) {
 			return nil
 		}
 		at = parent.Parent
